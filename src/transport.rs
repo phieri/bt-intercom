@@ -169,7 +169,8 @@ impl TransitionPhase {
 		if let Self::Preparing {
 			sources: current,
 			started_at,
-		} = self && current == sources
+		} = self
+			&& current == sources
 		{
 			return *started_at;
 		}
@@ -495,12 +496,13 @@ impl Coordinator {
 						|| snapshot.has_hfp_node(other_device.id))
 			});
 			if device.index(family).is_none()
-				&& !closing && let Err(error) = crate::bluez::checked(execute(&[
-				"bluetoothctl",
-				"connect-profile",
-				address.as_str(),
-				uuid,
-			])) {
+				&& !closing
+				&& let Err(error) = crate::bluez::checked(execute(&[
+					"bluetoothctl",
+					"connect-profile",
+					address.as_str(),
+					uuid,
+				])) {
 				log::debug!("{address}: could not request {}: {error}", family.name());
 				failures.push(format!(
 					"{address}: BlueZ refused {}: {error}",
