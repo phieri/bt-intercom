@@ -153,11 +153,13 @@ pub(crate) fn command_cancellable(
 		}
 	};
 	while !output.is_finished() || !error_reader.is_finished() {
-		if started.elapsed() >= timeout {
+		let cancelled = stopped.is_some_and(|flag| flag.load(Ordering::SeqCst));
+		if cancelled || started.elapsed() >= timeout {
 			kill_process_group(&mut child);
 			let _ = output.join();
 			let _ = error_reader.join();
-			return Err(format!("{name} timed out while draining command output"));
+			let reason = if cancelled { "cancelled" } else { "timed out" };
+			return Err(format!("{name} {reason} while draining command output"));
 		}
 		thread::sleep(CHILD_POLL_INTERVAL);
 	}
@@ -286,6 +288,28 @@ mod tests {
 			)
 			.unwrap_err()
 			.contains("timed out while draining command output")
+		);
+		assert!(start.elapsed() < Duration::from_secs(1));
+	}
+
+	#[test]
+	fn cancellation_interrupts_draining_after_child_exits() {
+		let stopped = Arc::new(AtomicBool::new(false));
+		let cancelled = Arc::clone(&stopped);
+		let worker = thread::spawn(move || {
+			command_cancellable(
+				&["sh", "-c", "sleep 30 & exit 0"],
+				Duration::from_secs(3),
+				Some(&cancelled),
+			)
+		});
+		thread::sleep(Duration::from_millis(200));
+		let start = Instant::now();
+		stopped.store(true, Ordering::SeqCst);
+		let error = worker.join().unwrap().unwrap_err();
+		assert!(
+			error.contains("cancelled while draining command output"),
+			"{error}"
 		);
 		assert!(start.elapsed() < Duration::from_secs(1));
 	}
