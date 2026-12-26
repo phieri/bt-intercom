@@ -121,6 +121,105 @@ fn addresses(args: &[Address]) -> Result<BTreeSet<Address>, String> {
 	Ok(args.iter().cloned().collect())
 }
 
+fn status_command(devices: Vec<Address>) -> Result<(), String> {
+	let allowed = addresses(&devices)?;
+	let mut router = Router::new(allowed);
+	let (headsets, _) = router.inspect()?;
+	let transport_devices = router.transport_devices()?;
+	for address in &router.allowed {
+		let info = command(&["bluetoothctl", "info", address], process::COMMAND_TIMEOUT);
+		let (identity, bluetooth) = bluetooth_summary(address, &info);
+		println!("{identity}: Bluetooth {bluetooth}");
+		match headsets.get(address) {
+			Some(headset) => println!(
+				"  PipeWire: {} ({} microphone ports, {} speaker ports)",
+				if headset.has_duplex_audio() {
+					"duplex ready"
+				} else {
+					"duplex unavailable"
+				},
+				headset.sources.len(),
+				headset.sinks.len()
+			),
+			None => println!("  PipeWire: headset not found"),
+		}
+		if let Some(device) = transport_devices.get(address) {
+			println!(
+				"  controller: {}; HFP: {}; A2DP: {}",
+				device.controller, device.hfp_available, device.a2dp_available
+			);
+		}
+	}
+	for warning in transport::controller_warnings(
+		&transport_devices,
+		transmit::Mode::HalfDuplex,
+		transport::Transport::ScoA2dp,
+		1,
+		1,
+	) {
+		log::warn!("{warning}");
+	}
+	Ok(())
+}
+
+fn diagnose_command(
+	devices: Vec<Address>,
+	sco_limit: usize,
+	a2dp_limit: usize,
+	passive: bool,
+) -> Result<(), String> {
+	let allowed = if devices.is_empty() {
+		load_headsets(&headset_network_path()?)?
+	} else {
+		addresses(&devices)?
+	};
+	let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let signal = std::sync::Arc::clone(&stopped);
+	ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::SeqCst))
+		.map_err(|error| error.to_string())?;
+	let execute = |args: &[&str]| {
+		process::command_cancellable(
+			args,
+			diagnostics::command_timeout(args),
+			Some(stopped.as_ref()),
+		)
+	};
+	let mut findings = Vec::new();
+	if !passive {
+		eprintln!(
+			"Testing connections and profiles; this can take several minutes and interrupts headset audio."
+		);
+		findings.extend(diagnostics::probe(
+			&allowed,
+			&stopped,
+			diagnostics::Timing::default(),
+			execute,
+		));
+	}
+	findings.extend(diagnostics::diagnose(
+		&allowed,
+		transmit::Mode::HalfDuplex,
+		transport::Transport::ScoA2dp,
+		sco_limit,
+		a2dp_limit,
+		execute,
+	));
+	let palette = terminal_style::Palette::detect(io::stdout().is_terminal());
+	for finding in &findings {
+		let (tag, meaning) = match finding.level {
+			diagnostics::Level::Info => ("ok  ", terminal_style::Meaning::Success),
+			diagnostics::Level::Warn => ("warn", terminal_style::Meaning::Warning),
+		};
+		println!("[{}] {}", palette.paint(meaning, tag), finding.text);
+	}
+	Ok(())
+}
+
+fn run_command(options: runtime_config::RunOptions) -> Result<(), String> {
+	let config = runtime_config::RunConfig::resolve(options, std::io::stderr().is_terminal())?;
+	session::Session::start(config)?.run()
+}
+
 /// Executes one CLI action, including the main polling and routing loop.
 fn run(action: CliCommand) -> Result<(), String> {
 	match action {
@@ -153,43 +252,7 @@ fn run(action: CliCommand) -> Result<(), String> {
 			);
 		}
 		CliCommand::Status { addresses: devices } => {
-			let allowed = addresses(&devices)?;
-			let mut router = Router::new(allowed);
-			let (headsets, _) = router.inspect()?;
-			let transport_devices = router.transport_devices()?;
-			for address in &router.allowed {
-				let info = command(&["bluetoothctl", "info", address], COMMAND_TIMEOUT);
-				let (identity, bluetooth) = bluetooth_summary(address, &info);
-				println!("{identity}: Bluetooth {bluetooth}");
-				match headsets.get(address) {
-					Some(headset) => println!(
-						"  PipeWire: {} ({} microphone ports, {} speaker ports)",
-						if headset.has_duplex_audio() {
-							"duplex ready"
-						} else {
-							"duplex unavailable"
-						},
-						headset.sources.len(),
-						headset.sinks.len()
-					),
-					None => println!("  PipeWire: headset not found"),
-				}
-				if let Some(device) = transport_devices.get(address) {
-					println!(
-						"  controller: {}; HFP: {}; A2DP: {}",
-						device.controller, device.hfp_available, device.a2dp_available
-					);
-				}
-			}
-			for warning in transport::controller_warnings(
-				&transport_devices,
-				transmit::Mode::HalfDuplex,
-				transport::Transport::ScoA2dp,
-				1,
-				1,
-			) {
-				log::warn!("{warning}");
-			}
+			status_command(devices)?;
 		}
 		CliCommand::Diagnose {
 			addresses: devices,
@@ -197,50 +260,7 @@ fn run(action: CliCommand) -> Result<(), String> {
 			a2dp_limit,
 			passive,
 		} => {
-			let allowed = if devices.is_empty() {
-				load_headsets(&headset_network_path()?)?
-			} else {
-				addresses(&devices)?
-			};
-			let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-			let signal = std::sync::Arc::clone(&stopped);
-			ctrlc::set_handler(move || signal.store(true, std::sync::atomic::Ordering::SeqCst))
-				.map_err(|error| error.to_string())?;
-			let execute = |args: &[&str]| {
-				process::command_cancellable(
-					args,
-					diagnostics::command_timeout(args),
-					Some(stopped.as_ref()),
-				)
-			};
-			let mut findings = Vec::new();
-			if !passive {
-				eprintln!(
-					"Testing connections and profiles; this can take several minutes and interrupts headset audio."
-				);
-				findings.extend(diagnostics::probe(
-					&allowed,
-					&stopped,
-					diagnostics::Timing::default(),
-					execute,
-				));
-			}
-			findings.extend(diagnostics::diagnose(
-				&allowed,
-				transmit::Mode::HalfDuplex,
-				transport::Transport::ScoA2dp,
-				sco_limit,
-				a2dp_limit,
-				execute,
-			));
-			let palette = terminal_style::Palette::detect(io::stdout().is_terminal());
-			for finding in &findings {
-				let (tag, meaning) = match finding.level {
-					diagnostics::Level::Info => ("ok  ", terminal_style::Meaning::Success),
-					diagnostics::Level::Warn => ("warn", terminal_style::Meaning::Warning),
-				};
-				println!("[{}] {}", palette.paint(meaning, tag), finding.text);
-			}
+			diagnose_command(devices, sco_limit, a2dp_limit, passive)?;
 		}
 		CliCommand::Run {
 			addresses: devices,
@@ -257,28 +277,24 @@ fn run(action: CliCommand) -> Result<(), String> {
 			host_source,
 			host_sink,
 		} => {
-			let config = runtime_config::RunConfig::resolve(
-				runtime_config::RunOptions {
-					addresses: devices,
-					interval,
-					connect: !no_connect,
-					sco_limit,
-					a2dp_limit,
-					buttons,
-					mode,
-					transport,
-					dashboard: show_dashboard,
-					host: host.then_some(runtime_config::HostConfig {
-						keyboards: host_keyboard,
-						audio: pipewire::HostSelection {
-							source: host_source,
-							sink: host_sink,
-						},
-					}),
-				},
-				std::io::stderr().is_terminal(),
-			)?;
-			session::Session::start(config)?.run()?;
+			run_command(runtime_config::RunOptions {
+				addresses: devices,
+				interval,
+				connect: !no_connect,
+				sco_limit,
+				a2dp_limit,
+				buttons,
+				mode,
+				transport,
+				dashboard: show_dashboard,
+				host: host.then_some(runtime_config::HostConfig {
+					keyboards: host_keyboard,
+					audio: pipewire::HostSelection {
+						source: host_source,
+						sink: host_sink,
+					},
+				}),
+			})?;
 		}
 		CliCommand::Completions { .. } => unreachable!("completions are handled before run"),
 	}
